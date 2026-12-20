@@ -2,6 +2,8 @@
 
 Moldura esmeralda para Windows que avisa quando uma automação está usando o computador. Ajuda a evitar que você mova o mouse ou digite no meio de uma tarefa.
 
+![Moldura esmeralda com o aviso Controle automático e o indicador IA em uma tela de demonstração](docs/images/overlay.png)
+
 A borda aparece em todos os monitores e permite clicar através dela. O Windows identifica entradas simuladas de mouse e teclado, inclusive macros. O aviso dura cinco segundos após a última entrada detectada. A moldura não identifica o autor da ação nem bloqueia o controle do PC.
 
 ## Como usar
