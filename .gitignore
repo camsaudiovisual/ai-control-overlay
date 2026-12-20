@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.log
+*.png
+*.jpg
+*.lnk
+.env*
+.venv/
+.unslop-anything/
