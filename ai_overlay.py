@@ -1,8 +1,9 @@
-"""AI Control Overlay — Moldura 3 (Windows click-through perimeter glow).
+"""AI Control Overlay (Windows click-through perimeter glow).
 
-Zero-dependency Python (stdlib + tkinter + ctypes) overlay that shows a
-pulsing colored border around every monitor, a top-center status chip, and
-a cursor-following 'IA' tag whenever an AI/MCP tool is controlling the PC.
+Zero-dependency Python (stdlib + ctypes) overlay that shows a glowing border
+and a status chip on every monitor, plus a cursor-following 'IA' tag, whenever
+an AI/MCP tool is controlling the PC. Turns amber if the user moves the mouse
+while the AI is using it.
 
 Usage:
   python ai_overlay.py daemon [--color #34d399] [--port 17429] [--active]
@@ -37,24 +38,20 @@ DEFAULT_LABEL = "MODO IA ATIVO"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17429
 DEFAULT_TIMEOUT = 120.0  # Auto-off safety timeout in seconds (0 disables)
-EDGE_PX = 1
-# Width and opacity, from the luminous rim towards the desktop.
-GLOW = ((1, .50), (1, .34), (1, .23), (2, .16), (2, .105), (3, .06), (4, .03), (5, .012))
+CONFLICT_COLOR = "#fbbf24"
+BUSY_SECONDS = 2.0  # The AI counts as using the mouse for this long after each simulated event
+HOLD_SECONDS = 8.0  # Dimmed frame while the AI thinks between two actions
+CAPTIONS = {"IA NO PREMIERE": "IA no Premiere", "MODO IA ATIVO": "IA ativa"}
+
+# Sizes in pixels at 100% display scale
+RIM_PX = 2
+GLOW_PX = 40
+GLOW_ALPHA = 0.7
+GLOW_SHADE = 0.75  # Darker than the rim, so the glow also shows on white windows
+SHADOW_PX = 10
+CHIP_TOP_PX = 10
 
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-
-# Win32 window style constants
-GWL_EXSTYLE = -20
-WS_EX_LAYERED = 0x00080000
-WS_EX_TRANSPARENT = 0x00000020
-WS_EX_TOPMOST = 0x00000008
-WS_EX_TOOLWINDOW = 0x00000080
-WS_EX_NOACTIVATE = 0x08000000
-LWA_ALPHA = 0x00000002
-SWP_NOSIZE = 0x0001
-SWP_NOMOVE = 0x0002
-SWP_NOACTIVATE = 0x0010
-HWND_TOPMOST = -1
 
 
 def validate_hex_color(value: str | None) -> str:
@@ -101,13 +98,40 @@ class OverlayState:
         self.should_quit = False
         self.version = 0
         self.automation_until = 0.0
+        self.busy_until = 0.0
+        self.conflict_until = 0.0
+        self.touch_start = self.last_touch = 0.0
 
-    def automation(self, seconds=5):
+    def automation(self, busy: float = BUSY_SECONDS, hold: float = HOLD_SECONDS) -> dict[str, Any]:
+        """A simulated mouse event happened."""
         with self._lock:
             if not self.automation_until:
                 self._bump()
-            self.automation_until = max(self.automation_until, time.monotonic() + seconds)
+            now = time.monotonic()
+            self.busy_until = max(self.busy_until, now + busy)
+            self.automation_until = max(self.automation_until, now + hold)
             return self._snapshot_locked()
+
+    def physical(self) -> None:
+        """The user moved the real mouse. Warn only if the AI is using it right now."""
+        with self._lock:
+            now = time.monotonic()
+            if now - self.last_touch > 0.3:
+                self.touch_start = now
+            self.last_touch = now
+            # A bump on the desk is shorter than this.
+            if now < self.busy_until and now - self.touch_start >= 0.15:
+                self.conflict_until = now + 1.5
+
+    def _mode_locked(self) -> str:
+        now = time.monotonic()
+        if self.should_quit or not (self.active or self.automation_until):
+            return "idle"
+        if self.automation_until and now < self.conflict_until:
+            return "conflict"
+        if self.active or now < self.busy_until:
+            return "active"
+        return "waiting"
 
     def _bump(self) -> None:
         self.version += 1
@@ -120,15 +144,23 @@ class OverlayState:
         timeout: float | None = None,
         show_cursor_tag: bool | None = None,
     ) -> dict[str, Any]:
+        # Validate everything first: a rejected request must not light the frame.
+        if color is not None:
+            color = validate_hex_color(color)
+        try:
+            eff_timeout = self.default_timeout if timeout is None else float(timeout)
+        except (TypeError, OverflowError) as exc:
+            raise ValueError("Timeout invalido: informe os segundos.") from exc
+        if not 0 <= eff_timeout < math.inf:
+            raise ValueError("Timeout invalido: use zero ou mais segundos.")
         with self._lock:
             self.active = True
             if label is not None and str(label).strip():
                 self.label = str(label).strip()[:48]
             if color is not None:
-                self.color = validate_hex_color(color)
+                self.color = color
             if show_cursor_tag is not None:
                 self.show_cursor_tag = bool(show_cursor_tag)
-            eff_timeout = self.default_timeout if timeout is None else float(timeout)
             self.expires_at = time.monotonic() + eff_timeout if eff_timeout > 0 else None
             self._bump()
             return self._snapshot_locked()
@@ -188,8 +220,9 @@ class OverlayState:
             remaining = max(0.0, round(self.expires_at - time.monotonic(), 1))
         return {
             "active": (self.active or bool(self.automation_until)) and not self.should_quit,
+            "mode": self._mode_locked(),
             "color": self.color,
-            "label": "Controle automático" if self.automation_until else self.label,
+            "label": "IA usando o mouse" if self.automation_until else self.label,
             "show_cursor_tag": self.show_cursor_tag,
             "remaining_seconds": round(max(0, self.automation_until - time.monotonic()), 1) if self.automation_until else remaining,
             "version": self.version,
@@ -238,7 +271,8 @@ def make_handler(state: OverlayState):
             try:
                 data = self._read_json()
                 if self.path == "/control":
-                    self._send_json(200, state.automation(20))
+                    # A pre-action notification alone is not evidence of mouse use.
+                    self._send_json(200, state.snapshot())
                     return
                 if self.path in ("/on", "/pulse"):
                     res = state.turn_on(
@@ -268,337 +302,435 @@ def make_handler(state: OverlayState):
     return ControlHandler
 
 
+class ControlServer(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR would let a second daemon share the port and draw a second frame.
+    allow_reuse_address = False
+
+
 def start_control_server(
     state: OverlayState, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT
 ) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), make_handler(state))
+    server = ControlServer((host, port), make_handler(state))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
 
 
 # ---------------------------------------------------------------------------
-# Win32 helpers (monitors, click-through styles, opacity, cursor position)
+# Win32 (monitors, click-through layered windows, mouse hook)
 # ---------------------------------------------------------------------------
 
 def enable_dpi_awareness() -> None:
-    if sys.platform != "win32":
-        return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # Per-monitor DPI aware
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+    except (AttributeError, OSError):
+        ctypes.windll.user32.SetProcessDPIAware()
 
 
-class _RECT(ctypes.Structure):
+class _BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
-        ("left", wintypes.LONG),
-        ("top", wintypes.LONG),
-        ("right", wintypes.LONG),
-        ("bottom", wintypes.LONG),
+        ("size", wintypes.DWORD), ("width", wintypes.LONG), ("height", wintypes.LONG),
+        ("planes", wintypes.WORD), ("bits", wintypes.WORD), ("compression", wintypes.DWORD),
+        ("image_size", wintypes.DWORD), ("xppm", wintypes.LONG), ("yppm", wintypes.LONG),
+        ("used", wintypes.DWORD), ("important", wintypes.DWORD),
     ]
 
 
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("op", ctypes.c_ubyte), ("flags", ctypes.c_ubyte),
+                ("alpha", ctypes.c_ubyte), ("format", ctypes.c_ubyte)]
 
 
-def get_monitors() -> list[tuple[int, int, int, int]]:
-    """Return list of (x, y, width, height) for all connected monitors."""
-    if sys.platform != "win32":
-        return [(0, 0, 1920, 1080)]
-    monitors: list[tuple[int, int, int, int]] = []
-    MONITORENUMPROC = ctypes.WINFUNCTYPE(
-        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(_RECT), wintypes.LPARAM
-    )
+def _api(dll, name, result, *args):
+    fn = getattr(dll, name)
+    fn.restype, fn.argtypes = result, args
+    return fn
 
-    def _cb(_hmon, _hdc, lprect, _lparam):
-        r = lprect.contents
-        monitors.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+
+# Private DLL instances: these prototypes must not leak into other ctypes users.
+_user, _gdi, _shcore = (ctypes.WinDLL(n) for n in ("user32", "gdi32", "shcore"))
+_H, _I, _U, _B = wintypes.HANDLE, ctypes.c_int, wintypes.UINT, wintypes.BOOL
+_LRESULT = ctypes.c_ssize_t
+_PPOINT, _PSIZE = ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE)
+_MonitorProc = ctypes.WINFUNCTYPE(_B, _H, _H, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+_HookProc = ctypes.WINFUNCTYPE(_LRESULT, _I, wintypes.WPARAM, wintypes.LPARAM)
+
+CreateWindowEx = _api(_user, "CreateWindowExW", _H, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                      wintypes.DWORD, _I, _I, _I, _I, _H, _H, _H, wintypes.LPVOID)
+DestroyWindow = _api(_user, "DestroyWindow", _B, _H)
+ShowWindow = _api(_user, "ShowWindow", _B, _H, _I)
+SetWindowPos = _api(_user, "SetWindowPos", _B, _H, _H, _I, _I, _I, _I, _U)
+SetWindowDisplayAffinity = _api(_user, "SetWindowDisplayAffinity", _B, _H, wintypes.DWORD)
+UpdateLayeredWindow = _api(_user, "UpdateLayeredWindow", _B, _H, _H, _PPOINT, _PSIZE, _H, _PPOINT,
+                           wintypes.DWORD, ctypes.POINTER(_BLENDFUNCTION), wintypes.DWORD)
+GetCursorPos = _api(_user, "GetCursorPos", _B, _PPOINT)
+EnumDisplayMonitors = _api(_user, "EnumDisplayMonitors", _B, _H, _H, _MonitorProc, wintypes.LPARAM)
+GetDpiForMonitor = _api(_shcore, "GetDpiForMonitor", ctypes.c_long, _H, _I,
+                        ctypes.POINTER(_U), ctypes.POINTER(_U))
+SystemParametersInfo = _api(_user, "SystemParametersInfoW", _B, _U, _U, wintypes.LPVOID, _U)
+MsgWait = _api(_user, "MsgWaitForMultipleObjects", wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+               _B, wintypes.DWORD, wintypes.DWORD)
+PeekMessage = _api(_user, "PeekMessageW", _B, ctypes.POINTER(wintypes.MSG), _H, _U, _U, _U)
+GetMessage = _api(_user, "GetMessageW", _I, ctypes.POINTER(wintypes.MSG), _H, _U, _U)
+DispatchMessage = _api(_user, "DispatchMessageW", _LRESULT, ctypes.POINTER(wintypes.MSG))
+SetTimer = _api(_user, "SetTimer", ctypes.c_size_t, _H, ctypes.c_size_t, _U, wintypes.LPVOID)
+SetWindowsHookEx = _api(_user, "SetWindowsHookExW", _H, _I, _HookProc, _H, wintypes.DWORD)
+UnhookWindowsHookEx = _api(_user, "UnhookWindowsHookEx", _B, _H)
+CallNextHookEx = _api(_user, "CallNextHookEx", _LRESULT, _H, _I, wintypes.WPARAM, wintypes.LPARAM)
+CreateCompatibleDC = _api(_gdi, "CreateCompatibleDC", _H, _H)
+DeleteDC = _api(_gdi, "DeleteDC", _B, _H)
+CreateDIBSection = _api(_gdi, "CreateDIBSection", _H, _H, ctypes.POINTER(_BITMAPINFOHEADER), _U,
+                        ctypes.POINTER(ctypes.c_void_p), _H, wintypes.DWORD)
+SelectObject = _api(_gdi, "SelectObject", _H, _H, _H)
+DeleteObject = _api(_gdi, "DeleteObject", _B, _H)
+CreateFont = _api(_gdi, "CreateFontW", _H, *[_I] * 5, *[wintypes.DWORD] * 8, wintypes.LPCWSTR)
+GetTextExtent = _api(_gdi, "GetTextExtentPoint32W", _B, _H, wintypes.LPCWSTR, _I, _PSIZE)
+SetTextColor = _api(_gdi, "SetTextColor", wintypes.DWORD, _H, wintypes.DWORD)
+SetBkMode = _api(_gdi, "SetBkMode", _I, _H, _I)
+TextOut = _api(_gdi, "TextOutW", _B, _H, _I, _I, wintypes.LPCWSTR, _I)
+
+# LAYERED | TRANSPARENT | TOPMOST | TOOLWINDOW | NOACTIVATE: on top, never focused, clicks pass through.
+OVERLAY_EXSTYLE = 0x00080000 | 0x20 | 0x8 | 0x80 | 0x08000000
+WS_POPUP = 0x80000000
+WDA_EXCLUDEFROMCAPTURE = 0x11
+TOPMOST = _H(-1)
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 1, 2, 4, 0x10
+
+
+def get_monitors() -> list[tuple[int, int, int, int, float]]:
+    """Return (x, y, width, height, scale) for every connected monitor."""
+    monitors: list[tuple[int, int, int, int, float]] = []
+
+    @_MonitorProc
+    def add(handle, _hdc, rect, _data):
+        r, dx, dy = rect.contents, _U(96), _U(96)
+        GetDpiForMonitor(handle, 0, ctypes.byref(dx), ctypes.byref(dy))
+        monitors.append((r.left, r.top, r.right - r.left, r.bottom - r.top, dx.value / 96))
         return True
 
-    ctypes.windll.user32.EnumDisplayMonitors(0, 0, MONITORENUMPROC(_cb), 0)
-    if not monitors:
-        w = ctypes.windll.user32.GetSystemMetrics(0)
-        h = ctypes.windll.user32.GetSystemMetrics(1)
-        monitors.append((0, 0, w, h))
+    EnumDisplayMonitors(None, None, add, 0)
     return monitors
 
 
-def get_cursor_pos() -> tuple[int, int]:
-    pt = _POINT()
-    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-    return pt.x, pt.y
+def animations_enabled() -> bool:
+    """Windows' own "Animation effects" accessibility setting."""
+    value = _B(True)
+    SystemParametersInfo(0x1042, 0, ctypes.byref(value), 0)  # SPI_GETCLIENTAREAANIMATION
+    return bool(value.value)
 
 
-def get_hwnd(tk_win) -> int:
-    tk_win.update_idletasks()
-    user32 = ctypes.windll.user32
-    hwnd = tk_win.winfo_id()
-    # For tkinter Toplevel, the outer Win32 window is the parent HWND.
-    parent = user32.GetParent(hwnd)
-    return parent if parent else hwnd
+def _bitmap(dc, w: int, h: int):
+    """Select a new top-down 32-bit bitmap into dc; return (handle, previous, pixel address)."""
+    info = _BITMAPINFOHEADER(ctypes.sizeof(_BITMAPINFOHEADER), w, -h, 1, 32)
+    bits = ctypes.c_void_p()
+    handle = CreateDIBSection(dc, ctypes.byref(info), 0, ctypes.byref(bits), None, 0)
+    if not handle:
+        raise OSError("CreateDIBSection falhou")
+    return handle, SelectObject(dc, handle), bits.value
 
 
-def apply_clickthrough(hwnd: int) -> None:
-    user32 = ctypes.windll.user32
-    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
-    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+class Layer:
+    """One click-through window with per-pixel transparency."""
 
+    def __init__(self, capturable: bool) -> None:
+        self.hwnd = CreateWindowEx(OVERLAY_EXSTYLE, "Static", None, WS_POPUP, 0, 0, 1, 1, None, None, None, None)
+        if not self.hwnd:
+            raise OSError("CreateWindowExW falhou")
+        self.alpha = 0
+        self.pos = (0, 0)
+        if not capturable:
+            # Keeps the frame out of the screenshots the AI reads and out of recordings.
+            SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
 
-def set_hwnd_alpha(hwnd: int, alpha_0_to_1: float) -> None:
-    alpha = max(0, min(255, int(round(alpha_0_to_1 * 255))))
-    ctypes.windll.user32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
+    def _update(self, *args) -> None:
+        blend = _BLENDFUNCTION(0, 0, self.alpha, 1)
+        UpdateLayeredWindow(self.hwnd, None, *args, 0, ctypes.byref(blend), 2)
 
+    def draw(self, image: tuple[int, int, bytes]) -> None:
+        self.w, self.h, pixels = image
+        dc = CreateCompatibleDC(None)
+        handle, previous, bits = _bitmap(dc, self.w, self.h)
+        ctypes.memmove(bits, pixels, len(pixels))
+        self._update(ctypes.byref(wintypes.POINT(*self.pos)), ctypes.byref(wintypes.SIZE(self.w, self.h)),
+                     dc, ctypes.byref(wintypes.POINT(0, 0)))
+        SelectObject(dc, previous)
+        DeleteObject(handle)
+        DeleteDC(dc)
 
-# ---------------------------------------------------------------------------
-# Overlay UI (tkinter Toplevel strips — zero transparentcolor halos)
-# ---------------------------------------------------------------------------
+    def move(self, x: int, y: int) -> None:
+        if (x, y) != self.pos:
+            self.pos = (x, y)
+            SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
 
-class AutomationSignal:
-    """Observe only Windows' injected flag. Never read keys, text or coordinates."""
-    def __init__(self):
-        self.pending = False
-        self.handles = []
-        self.callbacks = []
-        user = ctypes.windll.user32
-        result = ctypes.c_ssize_t
-        callback = ctypes.WINFUNCTYPE(result, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-        user.SetWindowsHookExW.restype = wintypes.HANDLE
-        user.SetWindowsHookExW.argtypes = [ctypes.c_int, callback, wintypes.HINSTANCE, wintypes.DWORD]
-        user.CallNextHookEx.restype = result
-        user.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
-        # flags field offsets in MSLLHOOKSTRUCT and KBDLLHOOKSTRUCT respectively.
-        for hook, offset, mask in ((14, 12, 1), (13, 8, 0x10)):
-            @callback
-            def observe(code, msg, ptr, offset=offset, mask=mask):
-                if code == 0 and ptr and wintypes.DWORD.from_address(ptr + offset).value & mask:
-                    self.pending = True
-                return user.CallNextHookEx(None, code, msg, ptr)
-
-            self.callbacks.append(observe)
-            handle = user.SetWindowsHookExW(hook, observe, None, 0)
-            if handle:
-                self.handles.append(handle)
-
-    def close(self):
-        for handle in self.handles:
-            ctypes.windll.user32.UnhookWindowsHookEx(wintypes.HANDLE(handle))
-
-
-class PerimeterOverlayApp:
-    def __init__(self, state: OverlayState, server: ThreadingHTTPServer) -> None:
-        import tkinter as tk
-
-        self.tk = tk
-        self.state = state
-        self.server = server
-        self.last_version = -1
-        self.visible = False
-        self.current_color = state.color
-        self.current_label = state.label
-        self.edge_windows: list[tuple[Any, int]] = []
-        self.glow_windows: list[tuple[Any, int]] = []
-
-        self.root = tk.Tk()
-        self.root.withdraw()
-
-        self._build_perimeter_windows()
-        self._build_chip_window()
-        self._build_cursor_tag()
-        self._sync_visibility(self.state.snapshot())
-        self.root.after(20, self._tick)
-
-    def _make_strip(self, x: int, y: int, w: int, h: int, color: str) -> tuple[Any, int]:
-        win = self.tk.Toplevel(self.root)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.configure(bg=color)
-        win.geometry(f"{w}x{h}+{x}+{y}")
-        win.withdraw()
-        hwnd = get_hwnd(win)
-        apply_clickthrough(hwnd)
-        return win, hwnd
-
-    def _build_perimeter_windows(self) -> None:
-        for mx, my, mw, mh in get_monitors():
-            inset = 0
-            for width, opacity in ((EDGE_PX, 1), *GLOW):
-                x, y = mx + inset, my + inset
-                w, h = mw - 2 * inset, mh - 2 * inset
-                # Disjoint strips keep each corner as bright as the adjacent edge.
-                for rect in ((x, y, w, width), (x, y+h-width, w, width),
-                             (x, y+width, width, h-2*width),
-                             (x+w-width, y+width, width, h-2*width)):
-                    win, hwnd = self._make_strip(*rect, self.current_color)
-                    if inset:
-                        set_hwnd_alpha(hwnd, opacity)
-                        self.glow_windows.append((win, hwnd))
-                    else:
-                        self.edge_windows.append((win, hwnd))
-                inset += width
-
-    @staticmethod
-    def _round(win, hwnd, diameter):
-        win.update_idletasks()
-        gdi = ctypes.windll.gdi32
-        gdi.CreateRoundRectRgn.restype = wintypes.HANDLE
-        region = gdi.CreateRoundRectRgn(0, 0, win.winfo_reqwidth() + 1,
-                                        win.winfo_reqheight() + 1, diameter, diameter)
-        if region:
-            # Windows owns the region after a successful SetWindowRgn.
-            handle = wintypes.HANDLE(region)
-            if not ctypes.windll.user32.SetWindowRgn(hwnd, handle, True):
-                gdi.DeleteObject(handle)
-
-    def _position_chip(self):
-        self.chip_win.update_idletasks()
-        cw = self.chip_win.winfo_reqwidth()
-        self.chip_win.geometry(f"+{(self.root.winfo_screenwidth() - cw) // 2}+6")
-        self._round(self.chip_win, self.chip_hwnd, 24)
-
-    @staticmethod
-    def _caption(label):
-        return {"IA NO PREMIERE": "IA no Premiere", "MODO IA ATIVO": "IA ativa"}.get(label, label)
-
-    def _build_chip_window(self) -> None:
-        self.chip_win = self.tk.Toplevel(self.root)
-        self.chip_win.overrideredirect(True)
-        self.chip_win.attributes("-topmost", True)
-        self.chip_win.configure(bg="#15362f")
-
-        self.chip_frame = self.tk.Frame(
-            self.chip_win,
-            bg="#15362f",
-            highlightthickness=0,
-            padx=10,
-            pady=3,
-        )
-        self.chip_frame.pack()
-
-        self.chip_dot = self.tk.Label(
-            self.chip_frame,
-            text="●",
-            fg=self.current_color,
-            bg="#15362f",
-            font=("Segoe UI Semibold", -12),
-        )
-        self.chip_dot.pack(side="left", padx=(0, 5))
-
-        self.chip_text = self.tk.Label(
-            self.chip_frame,
-            text=self._caption(self.current_label),
-            fg="#f8fafc",
-            bg="#15362f",
-            font=("Segoe UI Semibold", -12),
-        )
-        self.chip_text.pack(side="left")
-
-        self.chip_win.update_idletasks()
-        self.chip_win.withdraw()
-        self.chip_hwnd = get_hwnd(self.chip_win)
-        apply_clickthrough(self.chip_hwnd)
-        set_hwnd_alpha(self.chip_hwnd, 0.97)
-        self._position_chip()
-
-    def _build_cursor_tag(self) -> None:
-        self.tag_win = self.tk.Toplevel(self.root)
-        self.tag_win.overrideredirect(True)
-        self.tag_win.attributes("-topmost", True)
-        self.tag_win.configure(bg=self.current_color)
-        self.tag_label = self.tk.Label(
-            self.tag_win,
-            text="IA",
-            fg=contrast_text(self.current_color),
-            bg=self.current_color,
-            font=("Segoe UI", -10, "bold"),
-            padx=6,
-            pady=1,
-        )
-        self.tag_label.pack()
-        self.tag_win.withdraw()
-        self.tag_hwnd = get_hwnd(self.tag_win)
-        apply_clickthrough(self.tag_hwnd)
-        set_hwnd_alpha(self.tag_hwnd, 0.94)
-        self._round(self.tag_win, self.tag_hwnd, 14)
-
-    def _apply_style(self, color: str, label: str) -> None:
-        self.current_color = color
-        self.current_label = label
-        for win, _ in self.edge_windows + self.glow_windows:
-            win.configure(bg=color)
-        self.chip_dot.configure(fg=color)
-        self.chip_text.configure(text=self._caption(label))
-        self._position_chip()
-
-        self.tag_win.configure(bg=color)
-        self.tag_label.configure(bg=color, fg=contrast_text(color))
-
-    def _sync_visibility(self, snap: dict[str, Any]) -> None:
-        if snap["color"] != self.current_color or snap["label"] != self.current_label:
-            self._apply_style(snap["color"], snap["label"])
-
-        want_visible = bool(snap["active"])
-        if want_visible and not self.visible:
-            for win, hwnd in self.glow_windows + self.edge_windows:
-                win.deiconify()
-                apply_clickthrough(hwnd)
-            self.chip_win.deiconify()
-            apply_clickthrough(self.chip_hwnd)
-            if snap["show_cursor_tag"]:
-                self.tag_win.deiconify()
-                apply_clickthrough(self.tag_hwnd)
-            self.visible = True
-        elif not want_visible and self.visible:
-            for win, _ in self.edge_windows + self.glow_windows:
-                win.withdraw()
-            self.chip_win.withdraw()
-            self.tag_win.withdraw()
-            self.visible = False
-        elif want_visible:
-            if snap["show_cursor_tag"]:
-                self.tag_win.deiconify()
-            else:
-                self.tag_win.withdraw()
-
-    def _tick(self) -> None:
-        if self.signal.pending:
-            self.signal.pending = False
-            self.state.automation()
-        snap = self.state.snapshot()
-        if self.state.should_quit:
-            self.server.shutdown()
-            self.root.destroy()
+    def fade(self, opacity: float) -> None:
+        alpha = round(255 * max(0.0, min(1.0, opacity)))
+        if alpha == self.alpha:
             return
+        if not self.alpha:
+            ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
+            self.raise_()
+        self.alpha = alpha
+        self._update(None, None, None, None)
+        if not alpha:
+            ShowWindow(self.hwnd, 0)
 
-        if snap["version"] != self.last_version:
-            self.last_version = snap["version"]
-            self._sync_visibility(snap)
+    def raise_(self) -> None:
+        SetWindowPos(self.hwnd, TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
-        if self.visible:
-            # Smooth breathing glow via DWM layered alpha
-            wave = 0.5 + 0.5 * math.sin(time.monotonic() * 1.4)
-            edge_alpha = 0.78 + 0.19 * wave
-            for _, hwnd in self.edge_windows:
-                set_hwnd_alpha(hwnd, edge_alpha)
+    def close(self) -> None:
+        DestroyWindow(self.hwnd)
 
-            if snap["show_cursor_tag"]:
-                cx, cy = get_cursor_pos()
-                self.tag_win.geometry(f"+{cx + 18}+{cy + 16}")
 
-        self.root.after(33 if self.visible else 120, self._tick)
+class MouseWatcher(threading.Thread):
+    """Notes whether mouse events are simulated or physical. Never reads keys or coordinates.
+
+    Runs on its own thread because Windows holds every mouse event until the hook returns.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(daemon=True)
+        self.injected = False
+        self.physical = False
 
     def run(self) -> None:
-        self.signal = AutomationSignal()
-        try:
-            self.root.mainloop()
-        finally:
-            self.signal.close()
+        @_HookProc
+        def observe(code, msg, ptr):
+            if code == 0:
+                # MSLLHOOKSTRUCT.flags at offset 12, LLMHF_INJECTED = 1.
+                if wintypes.DWORD.from_address(ptr + 12).value & 1:
+                    self.injected = True
+                else:
+                    self.physical = True
+            return CallNextHookEx(None, code, msg, ptr)
+
+        hook = SetWindowsHookEx(14, observe, None, 0)  # WH_MOUSE_LL
+        # Windows drops a slow hook without telling anyone, so renew it every minute.
+        SetTimer(None, 0, 60_000, None)
+        msg = wintypes.MSG()
+        while GetMessage(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0113:  # WM_TIMER
+                if hook:
+                    UnhookWindowsHookEx(hook)
+                hook = SetWindowsHookEx(14, observe, None, 0)
+
+    def take(self) -> tuple[bool, bool]:
+        seen = self.injected, self.physical
+        self.injected = self.physical = False
+        return seen
+
+
+# ---------------------------------------------------------------------------
+# Drawing (premultiplied BGRA)
+# ---------------------------------------------------------------------------
+
+def _rgb(color: str) -> tuple[int, int, int]:
+    return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+
+
+def _pixel(rgb, alpha: float) -> bytes:
+    r, g, b = rgb
+    return bytes((round(b * alpha), round(g * alpha), round(r * alpha), round(255 * alpha)))
+
+
+def edge_images(color: str, w: int, h: int, scale: float) -> list[tuple[int, int, int, int, bytes]]:
+    """Four strips (x, y, width, height, pixels): a crisp rim that melts into a soft glow."""
+    depth = round(GLOW_PX * scale)
+    bright = _rgb(color)
+    deep = tuple(c * GLOW_SHADE for c in bright)
+
+    def at(distance: float) -> bytes:
+        rim = max(0.0, min(1.0, RIM_PX * scale + 0.5 - distance))
+        glow = GLOW_ALPHA * max(0.0, 1 - max(0.0, distance) / depth) ** 2
+        return _pixel([d + (b - d) * rim for b, d in zip(bright, deep)], max(rim, glow))
+
+    flat = [at(i + 0.5) for i in range(depth)]
+    # Squircle corners: the glow turns without a crease and hides very little of the screen.
+    corner = [[at(depth - ((depth - x - .5) ** 4 + (depth - y - .5) ** 4) ** .25) for x in range(depth)]
+              for y in range(depth)]
+    rows = [b"".join(row) + flat[y] * (w - 2 * depth) + b"".join(reversed(row)) for y, row in enumerate(corner)]
+    side = h - 2 * depth
+    return [
+        (0, 0, w, depth, b"".join(rows)),
+        (0, h - depth, w, depth, b"".join(reversed(rows))),
+        (0, depth, depth, side, b"".join(flat) * side),
+        (w - depth, depth, depth, side, b"".join(reversed(flat)) * side),
+    ]
+
+
+def _text_mask(text: str, size: int) -> tuple[int, int, bytes]:
+    """Text coverage, one byte per pixel. Drawn 4x larger and averaged, which GDI hinting cannot distort."""
+    dc = CreateCompatibleDC(None)
+    font = CreateFont(-size * 4, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI Semibold")
+    old_font = SelectObject(dc, font)
+    length = len(text.encode("utf-16-le")) // 2
+    extent = wintypes.SIZE()
+    GetTextExtent(dc, text, length, ctypes.byref(extent))
+    w, h = max(1, -(-extent.cx // 4)), max(1, -(-extent.cy // 4))
+    handle, previous, bits = _bitmap(dc, w * 4, h * 4)
+    SetTextColor(dc, 0xFFFFFF)
+    SetBkMode(dc, 1)  # Transparent
+    TextOut(dc, 0, 0, text, length)
+    _gdi.GdiFlush()
+    big = ctypes.string_at(bits, w * h * 64)[1::4]
+    SelectObject(dc, previous)
+    SelectObject(dc, old_font)
+    DeleteObject(handle)
+    DeleteObject(font)
+    DeleteDC(dc)
+    stride = w * 4
+    return w, h, bytes(
+        sum(sum(big[(y * 4 + i) * stride + x * 4:(y * 4 + i) * stride + x * 4 + 4]) for i in range(4)) // 16
+        for y in range(h) for x in range(w))
+
+
+def pill_image(text: str, scale: float, *, size: int, pad: tuple[int, int], fill: str, ink: str,
+               border: str | None = None) -> tuple[int, int, bytes]:
+    """Text on a capsule with a soft shadow, inside a transparent margin of SHADOW_PX."""
+    tw, th, mask = _text_mask(text, round(size * scale))
+    margin = round(SHADOW_PX * scale)
+    pw, ph = tw + 2 * round(pad[0] * scale), th + 2 * round(pad[1] * scale)
+    w, h, radius = pw + 2 * margin, ph + 2 * margin, ph / 2
+    tx, ty = (w - tw) // 2, (h - th) // 2
+    fill_rgb, ink_rgb, border_rgb = _rgb(fill), _rgb(ink), _rgb(border or fill)
+    out = bytearray()
+    for y in range(h):
+        dy = y + .5 - h / 2
+        for x in range(w):
+            dx = max(0.0, abs(x + .5 - w / 2) - (pw / 2 - radius))
+            distance = math.hypot(dx, dy) - radius
+            body = max(0.0, min(1.0, .5 - distance))
+            if not body:
+                out += _pixel((0, 0, 0), .32 * max(0.0, 1 - distance / margin) ** 2)
+                continue
+            ring = max(0.0, min(1.0, distance + scale + .5)) * .55
+            inside = 0 <= x - tx < tw and 0 <= y - ty < th
+            glyph = mask[(y - ty) * tw + x - tx] / 255 if inside else 0
+            rgb = [f + (b - f) * ring for f, b in zip(fill_rgb, border_rgb)]
+            rgb = [c + (i - c) * glyph for c, i in zip(rgb, ink_rgb)]
+            # Shadow under the antialiased edge keeps it from showing a light fringe.
+            shade = .32 * (1 - body)
+            r, g, b = (c * body for c in rgb)
+            out += bytes((round(b), round(g), round(r), round(255 * (body + shade))))
+    return w, h, bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# Overlay UI
+# ---------------------------------------------------------------------------
+
+class PerimeterOverlayApp:
+    def __init__(self, state: OverlayState, server: ThreadingHTTPServer, capturable: bool = False) -> None:
+        self.state = state
+        self.server = server
+        self.capturable = capturable
+        self.level = 0.0
+        self.next_refresh = 0.0
+        self.look: tuple | None = None
+        self.monitors: list[tuple[int, int, int, int, float]] = []
+        self.edges: list[Layer] = []
+        self.chips: list[Layer] = []
+        self.tag = Layer(capturable)
+        self.watcher = MouseWatcher()
+
+    def _refresh(self) -> None:
+        """Follow monitors that were connected, resized or woken up since the last check."""
+        self.animate = animations_enabled()
+        monitors = get_monitors()
+        if monitors != self.monitors:
+            for layer in self.edges + self.chips:
+                layer.close()
+            self.monitors = monitors
+            self.edges = [Layer(self.capturable) for _ in monitors for _ in range(4)]
+            self.chips = [Layer(self.capturable) for _ in monitors]
+            self.look = None
+        for layer in [*self.edges, *self.chips, self.tag]:
+            layer.raise_()
+
+    def _paint(self, color: str, label: str, conflict: bool) -> None:
+        if conflict:
+            color, label = CONFLICT_COLOR, "Solte o mouse, a IA está usando"
+        if (color, label) == self.look:
+            return
+        self.look = color, label
+        ink = contrast_text(color)
+        chip_colors = {"fill": color, "ink": ink} if conflict else {
+            "fill": "#0c1613", "ink": "#f4faf7", "border": color}
+        edges = iter(self.edges)
+        for (mx, my, mw, mh, scale), chip in zip(self.monitors, self.chips):
+            for x, y, w, h, pixels in edge_images(color, mw, mh, scale):
+                layer = next(edges)
+                layer.pos = (mx + x, my + y)
+                layer.draw((w, h, pixels))
+            image = pill_image(CAPTIONS.get(label, label), scale, size=13, pad=(14, 6), **chip_colors)
+            chip.pos = (mx + (mw - image[0]) // 2, my + round((CHIP_TOP_PX - SHADOW_PX) * scale))
+            chip.draw(image)
+        self.tag_images = {scale: pill_image("IA", scale, size=11, pad=(7, 2), fill=color, ink=ink)
+                           for scale in {m[4] for m in self.monitors}}
+        self.tag_scale = None
+
+    def _follow_cursor(self) -> None:
+        point = wintypes.POINT()
+        if not GetCursorPos(ctypes.byref(point)):
+            return  # Secure desktop (UAC, lock screen)
+        x, y = point.x, point.y
+        for mx, my, mw, mh, scale in self.monitors:
+            if mx <= x < mx + mw and my <= y < my + mh:
+                break
+        else:
+            return
+        if scale != self.tag_scale:
+            self.tag_scale = scale
+            self.tag.draw(self.tag_images[scale])
+        margin, dx, dy = round(SHADOW_PX * scale), round(16 * scale), round(18 * scale)
+        w, h = self.tag.w - 2 * margin, self.tag.h - 2 * margin
+        # Flip to the other side of the cursor instead of leaving the screen.
+        left = x + dx if x + dx + w <= mx + mw else x - dx // 2 - w
+        top = y + dy if y + dy + h <= my + mh else y - dy // 2 - h
+        self.tag.move(left - margin, top - margin)
+
+    def _frame(self, elapsed: float) -> None:
+        injected, physical = self.watcher.take()
+        if injected:
+            self.state.automation()
+        if physical:
+            self.state.physical()
+        snap = self.state.snapshot()
+        target = {"idle": 0.0, "waiting": .5}.get(snap["mode"], 1.0)
+        if not target and not self.level:
+            return
+        now = time.monotonic()
+        if not self.level or now >= self.next_refresh:
+            self._refresh()
+            self.next_refresh = now + 1
+        if target or self.look is None:  # While fading out, keep the last look.
+            self._paint(snap["color"], snap["label"], snap["mode"] == "conflict")
+        if self.animate:
+            self.level += (target - self.level) * min(1.0, elapsed * 9)
+            if abs(target - self.level) < .01:
+                self.level = target
+            pulse = .86 + .14 * math.sin(now * 2.4)
+        else:
+            self.level, pulse = target, 1.0
+        for layer in self.edges:
+            layer.fade(self.level * pulse)
+        for layer in self.chips:
+            layer.fade(self.level * 1.7)
+        if snap["show_cursor_tag"]:
+            self._follow_cursor()
+        self.tag.fade(self.level * 1.7 if snap["show_cursor_tag"] else 0)
+
+    def run(self) -> None:
+        self.watcher.start()
+        msg = wintypes.MSG()
+        last = time.monotonic()
+        while not self.state.should_quit:
+            MsgWait(0, None, False, 15 if self.level else 100, 0x04FF)  # QS_ALLINPUT
+            while PeekMessage(ctypes.byref(msg), None, 0, 0, 1):
+                DispatchMessage(ctypes.byref(msg))
+            now = time.monotonic()
+            self._frame(min(.03, now - last))  # Clamped so the first frame after idling still fades in
+            last = now
+        self.server.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -642,7 +774,7 @@ def _ensure_daemon_running(port: int, color: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AI Control Overlay (Moldura 3)")
+    parser = argparse.ArgumentParser(description="AI Control Overlay")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_daemon = sub.add_parser("daemon", help="Inicia o servico de overlay em segundo plano")
@@ -652,6 +784,8 @@ def main(argv: list[str] | None = None) -> int:
     p_daemon.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     p_daemon.add_argument("--active", action="store_true")
     p_daemon.add_argument("--no-cursor-tag", action="store_true")
+    p_daemon.add_argument("--capturable", action="store_true",
+                          help="Mostra a moldura em prints e gravacoes de tela")
 
     p_on = sub.add_parser("on", help="Ativa a moldura")
     p_on.add_argument("--label", default=None)
@@ -678,9 +812,12 @@ def main(argv: list[str] | None = None) -> int:
             show_cursor_tag=not args.no_cursor_tag,
             default_timeout=args.timeout,
         )
-        server = start_control_server(state, DEFAULT_HOST, args.port)
-        app = PerimeterOverlayApp(state, server)
-        app.run()
+        try:
+            server = start_control_server(state, DEFAULT_HOST, args.port)
+        except OSError as exc:
+            print(f"Porta {args.port} ocupada, o servico ja deve estar rodando: {exc}", file=sys.stderr)
+            return 1
+        PerimeterOverlayApp(state, server, args.capturable).run()
         return 0
 
     if args.cmd == "on":
